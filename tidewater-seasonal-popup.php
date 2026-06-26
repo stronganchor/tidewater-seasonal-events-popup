@@ -3,7 +3,7 @@
  * Plugin Name: Tidewater Seasonal Popup
  * Plugin URI: https://github.com/stronganchor/tidewater-seasonal-events-popup
  * Description: Site-wide seasonal event popup for Tidewater Tours.
- * Version: 1.1.0
+ * Version: 1.1.1
  * Update URI: https://github.com/stronganchor/tidewater-seasonal-events-popup
  * Author: Strong Anchor Tech
  * Author URI: https://stronganchortech.com
@@ -19,7 +19,7 @@ if ( ! defined( 'TIDEWATER_SEASONAL_POPUP_OPTION' ) ) {
 }
 
 if ( ! defined( 'TIDEWATER_SEASONAL_POPUP_VERSION' ) ) {
-	define( 'TIDEWATER_SEASONAL_POPUP_VERSION', '1.1.0' );
+	define( 'TIDEWATER_SEASONAL_POPUP_VERSION', '1.1.1' );
 }
 
 if ( ! defined( 'TIDEWATER_SEASONAL_POPUP_FILE' ) ) {
@@ -43,22 +43,41 @@ function tidewater_seasonal_popup_update_branch() {
 	return (string) apply_filters( 'tidewater_seasonal_popup_update_branch', $branch );
 }
 
+function tidewater_seasonal_popup_update_repository() {
+	return (string) apply_filters(
+		'tidewater_seasonal_popup_update_repository',
+		'https://github.com/stronganchor/tidewater-seasonal-events-popup'
+	);
+}
+
+function tidewater_seasonal_popup_update_token() {
+	foreach ( array( 'TIDEWATER_SEASONAL_POPUP_GITHUB_TOKEN', 'STRONGANCHOR_GITHUB_TOKEN', 'ANCHOR_GITHUB_TOKEN' ) as $constant_name ) {
+		if ( ! defined( $constant_name ) || ! is_string( constant( $constant_name ) ) ) {
+			continue;
+		}
+
+		$token = trim( (string) constant( $constant_name ) );
+		if ( '' !== $token ) {
+			return $token;
+		}
+	}
+
+	return '';
+}
+
 function tidewater_seasonal_popup_bootstrap_update_checker() {
 	$checker_file = TIDEWATER_SEASONAL_POPUP_DIR . 'plugin-update-checker/plugin-update-checker.php';
 	if ( ! file_exists( $checker_file ) ) {
-		return;
+		return false;
 	}
 
 	require_once $checker_file;
 
 	if ( ! class_exists( '\YahnisElsts\PluginUpdateChecker\v5\PucFactory' ) ) {
-		return;
+		return false;
 	}
 
-	$repo_url = (string) apply_filters(
-		'tidewater_seasonal_popup_update_repository',
-		'https://github.com/stronganchor/tidewater-seasonal-events-popup'
-	);
+	$repo_url = tidewater_seasonal_popup_update_repository();
 	$slug     = dirname( plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE ) );
 
 	$update_checker = \YahnisElsts\PluginUpdateChecker\v5\PucFactory::buildUpdateChecker(
@@ -69,20 +88,184 @@ function tidewater_seasonal_popup_bootstrap_update_checker() {
 
 	$update_checker->setBranch( tidewater_seasonal_popup_update_branch() );
 
-	foreach ( array( 'TIDEWATER_SEASONAL_POPUP_GITHUB_TOKEN', 'STRONGANCHOR_GITHUB_TOKEN', 'ANCHOR_GITHUB_TOKEN' ) as $constant_name ) {
-		if ( ! defined( $constant_name ) || ! is_string( constant( $constant_name ) ) ) {
-			continue;
-		}
-
-		$token = trim( (string) constant( $constant_name ) );
-		if ( '' !== $token ) {
-			$update_checker->setAuthentication( $token );
-			break;
-		}
+	$token = tidewater_seasonal_popup_update_token();
+	if ( '' !== $token ) {
+		$update_checker->setAuthentication( $token );
 	}
+
+	return true;
 }
 
-tidewater_seasonal_popup_bootstrap_update_checker();
+function tidewater_seasonal_popup_github_request( $url ) {
+	$args = array(
+		'timeout' => 10,
+		'headers' => array(
+			'Accept'     => 'application/vnd.github+json',
+			'User-Agent' => 'Tidewater Seasonal Popup/' . TIDEWATER_SEASONAL_POPUP_VERSION,
+		),
+	);
+
+	$token = tidewater_seasonal_popup_update_token();
+	if ( '' !== $token ) {
+		$args['headers']['Authorization'] = 'Bearer ' . $token;
+	}
+
+	$response = wp_remote_get( $url, $args );
+	if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
+		return null;
+	}
+
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	return is_array( $data ) ? $data : null;
+}
+
+function tidewater_seasonal_popup_parse_github_repo() {
+	$path  = wp_parse_url( tidewater_seasonal_popup_update_repository(), PHP_URL_PATH );
+	$parts = array_values( array_filter( explode( '/', trim( (string) $path, '/' ) ) ) );
+
+	if ( count( $parts ) < 2 ) {
+		return null;
+	}
+
+	return array(
+		'owner' => $parts[0],
+		'repo'  => $parts[1],
+	);
+}
+
+function tidewater_seasonal_popup_fallback_update_data() {
+	$cached = get_site_transient( 'tidewater_seasonal_popup_update_data' );
+	if ( is_array( $cached ) ) {
+		return $cached;
+	}
+
+	$repo = tidewater_seasonal_popup_parse_github_repo();
+	if ( ! $repo ) {
+		return null;
+	}
+
+	$api_base = sprintf(
+		'https://api.github.com/repos/%1$s/%2$s',
+		rawurlencode( $repo['owner'] ),
+		rawurlencode( $repo['repo'] )
+	);
+	$data     = tidewater_seasonal_popup_github_request( $api_base . '/releases/latest' );
+
+	if ( $data && ! empty( $data['tag_name'] ) ) {
+		$update = array(
+			'name'        => 'Tidewater Seasonal Popup',
+			'version'     => ltrim( (string) $data['tag_name'], 'vV' ),
+			'tag'         => (string) $data['tag_name'],
+			'package'     => (string) ( $data['zipball_url'] ?? '' ),
+			'details_url' => (string) ( $data['html_url'] ?? tidewater_seasonal_popup_update_repository() ),
+			'body'        => (string) ( $data['body'] ?? '' ),
+		);
+	} else {
+		$tags = tidewater_seasonal_popup_github_request( $api_base . '/tags?per_page=1' );
+		if ( ! is_array( $tags ) || empty( $tags[0]['name'] ) ) {
+			return null;
+		}
+
+		$update = array(
+			'name'        => 'Tidewater Seasonal Popup',
+			'version'     => ltrim( (string) $tags[0]['name'], 'vV' ),
+			'tag'         => (string) $tags[0]['name'],
+			'package'     => (string) ( $tags[0]['zipball_url'] ?? '' ),
+			'details_url' => tidewater_seasonal_popup_update_repository(),
+			'body'        => '',
+		);
+	}
+
+	if ( empty( $update['version'] ) || empty( $update['package'] ) ) {
+		return null;
+	}
+
+	set_site_transient( 'tidewater_seasonal_popup_update_data', $update, 6 * HOUR_IN_SECONDS );
+	return $update;
+}
+
+function tidewater_seasonal_popup_fallback_update_transient( $transient ) {
+	if ( ! is_object( $transient ) ) {
+		return $transient;
+	}
+
+	$update = tidewater_seasonal_popup_fallback_update_data();
+	if ( ! $update || ! version_compare( $update['version'], TIDEWATER_SEASONAL_POPUP_VERSION, '>' ) ) {
+		return $transient;
+	}
+
+	$plugin = plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE );
+
+	$transient->response[ $plugin ] = (object) array(
+		'id'          => tidewater_seasonal_popup_update_repository(),
+		'slug'        => dirname( $plugin ),
+		'plugin'      => $plugin,
+		'new_version' => $update['version'],
+		'url'         => $update['details_url'],
+		'package'     => $update['package'],
+	);
+
+	return $transient;
+}
+
+function tidewater_seasonal_popup_fallback_plugin_info( $result, $action, $args ) {
+	if ( 'plugin_information' !== $action || empty( $args->slug ) || dirname( plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE ) ) !== $args->slug ) {
+		return $result;
+	}
+
+	$update = tidewater_seasonal_popup_fallback_update_data();
+	if ( ! $update ) {
+		return $result;
+	}
+
+	return (object) array(
+		'name'          => $update['name'],
+		'slug'          => dirname( plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE ) ),
+		'version'       => $update['version'],
+		'homepage'      => tidewater_seasonal_popup_update_repository(),
+		'download_link' => $update['package'],
+		'sections'      => array(
+			'description' => 'Site-wide seasonal event popup for Tidewater Tours.',
+			'changelog'   => $update['body'],
+		),
+	);
+}
+
+function tidewater_seasonal_popup_fallback_fix_update_source( $source, $remote_source, $upgrader, $hook_extra = null ) {
+	if ( empty( $hook_extra['plugin'] ) || plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE ) !== $hook_extra['plugin'] ) {
+		return $source;
+	}
+
+	global $wp_filesystem;
+	if ( ! $wp_filesystem ) {
+		return $source;
+	}
+
+	$desired = trailingslashit( $remote_source ) . dirname( plugin_basename( TIDEWATER_SEASONAL_POPUP_FILE ) );
+	if ( trailingslashit( $source ) === trailingslashit( $desired ) ) {
+		return $source;
+	}
+
+	if ( $wp_filesystem->exists( $desired ) ) {
+		$wp_filesystem->delete( $desired, true );
+	}
+
+	if ( $wp_filesystem->move( $source, $desired, true ) ) {
+		return $desired;
+	}
+
+	return $source;
+}
+
+function tidewater_seasonal_popup_bootstrap_fallback_update_checker() {
+	add_filter( 'pre_set_site_transient_update_plugins', 'tidewater_seasonal_popup_fallback_update_transient' );
+	add_filter( 'plugins_api', 'tidewater_seasonal_popup_fallback_plugin_info', 10, 3 );
+	add_filter( 'upgrader_source_selection', 'tidewater_seasonal_popup_fallback_fix_update_source', 10, 4 );
+}
+
+if ( ! tidewater_seasonal_popup_bootstrap_update_checker() ) {
+	tidewater_seasonal_popup_bootstrap_fallback_update_checker();
+}
 
 function tidewater_seasonal_popup_defaults() {
 	return array(
